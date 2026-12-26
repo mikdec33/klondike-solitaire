@@ -313,7 +313,7 @@ function newGame(draw) {
     for (let c = row; c < 7; c++) { G.cols[c].push({ id: deck[n], up: c === row }); order.push(deck[n]); n++; }
   }
   G.stock = deck.slice(n);
-  hist = []; initSnap = snap(); sel = null; busy = false; stuck = false;
+  hist = []; initSnap = snap(); sel = null; busy = false; stuck = false; clearTimeout(stuckTimer);
   prefs.draw = draw; store(PREF_KEY, prefs);
   layout();
   board.classList.add('notrans');
@@ -325,7 +325,7 @@ function newGame(draw) {
 }
 function restartDeal() {
   restore(initSnap);
-  G.time = 0; G.won = false; hist = []; sel = null; busy = false; stuck = false;
+  G.time = 0; G.won = false; hist = []; sel = null; busy = false; stuck = false; clearTimeout(stuckTimer);
   render(); save();
 }
 
@@ -469,43 +469,23 @@ function finish() {
 }
 
 /* ---------- hint and "no more moves" ---------- */
-// Is there a King that could still use an empty column?
-function kingWaiting() {
-  return [12, 25, 38, 51].some(k => !G.found[suit(k)].includes(k) && !G.cols.some(col => col.length && col[0].id === k));
+const toAnyCol = src => {
+  for (let c = 0; c < 7; c++) { const dst = { t: 'col', c }; if (legal(src, dst)) return { src, dst }; }
+  return null;
+};
+// Play the card showing on the deck, to its foundation if possible.
+function wastePlay() {
+  if (!G.waste.length) return null;
+  const src = { t: 'waste' }, dst = FOUND(top(G.waste));
+  return legal(src, dst) ? { src, dst } : toAnyCol(src);
 }
-// A move worth making right now, or null. Moves that only shuffle cards back and forth are left out.
-function findHint() {
-  const singles = [];
-  G.cols.forEach((col, c) => { if (col.length) singles.push({ t: 'col', c, i: col.length - 1 }); });
-  if (G.waste.length) singles.push({ t: 'waste' });
-  for (const src of singles) {
-    const dst = FOUND(srcIds(src)[0]);
+// Send a column's top card to its foundation.
+function foundationPlay() {
+  for (let c = 0; c < 7; c++) {
+    const col = G.cols[c];
+    if (!col.length) continue;
+    const src = { t: 'col', c, i: col.length - 1 }, dst = FOUND(top(col).id);
     if (legal(src, dst)) return { src, dst };
-  }
-  const blocks = G.cols.map((col, c) => ({ t: 'col', c, i: col.findIndex(k => k.up) })).filter(s => s.i >= 0);
-  const toCol = (src, allowEmpty) => {
-    for (let c = 0; c < 7; c++) {
-      const dst = { t: 'col', c };
-      if (legal(src, dst) && (allowEmpty || G.cols[c].length)) return { src, dst };
-    }
-    return null;
-  };
-  // turn over a face-down card
-  for (const src of blocks) { if (src.i > 0) { const h = toCol(src, true); if (h) return h; } }
-  // play the card showing on the deck
-  if (G.waste.length) { const h = toCol({ t: 'waste' }, true); if (h) return h; }
-  // split a run to uncover a card that can go straight to its foundation
-  for (const b of blocks) {
-    const col = G.cols[b.c];
-    for (let j = b.i + 1; j < col.length; j++) {
-      if (!fitsFound(col[j - 1].id)) continue;
-      const h = toCol({ t: 'col', c: b.c, i: j }, false);
-      if (h) return h;
-    }
-  }
-  // clear a column, if a King is waiting for the space
-  if (kingWaiting()) {
-    for (const src of blocks) { if (src.i === 0 && rank(G.cols[src.c][0].id) !== 13) { const h = toCol(src, false); if (h) return h; } }
   }
   return null;
 }
@@ -522,44 +502,125 @@ function deckTops() {
   pass(G.waste.concat(rest));
   return out;
 }
-function deckHasPlay() {
-  for (const id of deckTops()) {
-    if (fitsFound(id)) return true;
-    for (let c = 0; c < 7; c++) if (fitsCol(id, c)) return true;
+// Looks ahead through every way of rearranging the face-up cards (moving runs or parts of runs between
+// columns, playing to the foundations, and pulling cards back down from the foundations) for a position
+// where a face-down card can be turned over or a deck card can be played. Those are the only things that
+// move a game forward, so if none can be reached the game is lost.
+// Returns {stuck}, {deck} (just draw), {move} (first step toward progress), {open} or {unknown}.
+function lookAhead(maxNodes) {
+  const down = G.cols.map(col => col.filter(k => !k.up).length);
+  if (!down.some(n => n) && !G.stock.length && !G.waste.length) return { open: true };
+  const deck = [...deckTops()];
+  const fits = (id, col) => col.length ? red(top(col)) !== red(id) && rank(top(col)) === rank(id) + 1 : rank(id) === 13;
+  const onFound = (s, id) => s.found[suit(id)] === rank(id) - 1;
+  // Columns with nothing face-down are interchangeable, so they are sorted to avoid re-checking mirror images.
+  const key = s => {
+    const fixed = [], free = [];
+    s.cols.forEach((c, i) => (down[i] ? fixed : free).push(c.join(',')));
+    return fixed.join('|') + '/' + free.sort().join('|') + '#' + s.found.join(',');
+  };
+  const root = { cols: G.cols.map(col => col.filter(k => k.up).map(k => k.id)), found: G.found.map(f => f.length), first: null };
+  const seen = new Set([key(root)]), queue = [root];
+  for (let n = 0; n < queue.length; n++) {
+    if (n >= (maxNodes || 20000)) return { unknown: true };
+    const s = queue[n];
+    // can a face-down card be turned over from here?
+    for (let c = 0; c < 7; c++) {
+      const col = s.cols[c];
+      if (!down[c] || !col.length) continue;
+      const src = { t: 'col', c, i: down[c] };
+      if (col.length === 1 && onFound(s, col[0])) return { move: s.first || { src, dst: FOUND(col[0]) } };
+      for (let d = 0; d < 7; d++) {
+        if (d !== c && fits(col[0], s.cols[d])) return { move: s.first || { src, dst: { t: 'col', c: d } } };
+      }
+    }
+    // can a deck card be played from here?
+    for (const id of deck) {
+      if (onFound(s, id) || s.cols.some(col => fits(id, col))) return s.first ? { move: s.first } : { deck: true };
+    }
+    // otherwise try every rearrangement
+    const push = (cols, found, mv) => {
+      const t = { cols, found, first: s.first || mv }, k = key(t);
+      if (!seen.has(k)) { seen.add(k); queue.push(t); }
+    };
+    for (let c = 0; c < 7; c++) {
+      const col = s.cols[c];
+      for (let j = 0; j < col.length; j++) {
+        if (j === 0 && down[c]) continue;
+        for (let d = 0; d < 7; d++) {
+          if (d === c || !fits(col[j], s.cols[d]) || (j === 0 && !s.cols[d].length)) continue;
+          const cols = s.cols.slice();
+          cols[c] = col.slice(0, j); cols[d] = s.cols[d].concat(col.slice(j));
+          push(cols, s.found, { src: { t: 'col', c, i: down[c] + j }, dst: { t: 'col', c: d } });
+        }
+      }
+      if (col.length && !(col.length === 1 && down[c]) && onFound(s, top(col))) {
+        const id = top(col), cols = s.cols.slice(), found = s.found.slice();
+        cols[c] = col.slice(0, -1); found[suit(id)]++;
+        push(cols, found, { src: { t: 'col', c, i: down[c] + col.length - 1 }, dst: FOUND(id) });
+      }
+    }
+    for (let f = 0; f < 4; f++) {
+      if (!s.found[f]) continue;
+      const id = f * 13 + s.found[f] - 1;
+      for (let d = 0; d < 7; d++) {
+        if (!fits(id, s.cols[d])) continue;
+        const cols = s.cols.slice(), found = s.found.slice();
+        cols[d] = s.cols[d].concat([id]); found[f]--;
+        push(cols, found, { src: { t: 'found', f }, dst: { t: 'col', c: d } });
+      }
+    }
   }
-  return false;
+  return { stuck: true };
 }
-const NO_MOVES = 'No more moves — tap New Deal to start again';
+const NO_MOVES = 'No useful moves left — tap New Deal to start again';
 function announceStuck() {
   toast(NO_MOVES, 4500);
   const b = $('#btn-deal');
   b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge');
   setTimeout(() => b.classList.remove('nudge'), 2200);
 }
+// Runs shortly after each move so it never holds up the card animation. Most positions settle in well
+// under a millisecond; a tangled one gets a second, deeper look, and if that is still undecided the game
+// says nothing rather than risk a false alarm.
+let stuckTimer = 0;
 function checkStuck() {
+  clearTimeout(stuckTimer);
+  if (!G || G.won) return;
+  stuckTimer = setTimeout(() => runStuckCheck(4000), 260);
+}
+function runStuckCheck(maxNodes) {
   if (!G || G.won || busy) return;
-  const now = !findHint() && !deckHasPlay();
+  if (ptr) { stuckTimer = setTimeout(() => runStuckCheck(maxNodes), 300); return; }
+  const ahead = lookAhead(maxNodes);
+  if (ahead.unknown && maxNodes < 25000) { stuckTimer = setTimeout(() => runStuckCheck(25000), 500); return; }
+  const now = !!ahead.stuck;
   if (now && !stuck) announceStuck();
   stuck = now;
 }
+function showHint(h) {
+  const ids = srcIds(h.src);
+  const pile = h.dst.t === 'found' ? G.found[h.dst.f] : G.cols[h.dst.c];
+  if (pile.length) ids.push(h.dst.t === 'found' ? top(pile) : top(pile).id);
+  else flashSlot(h.dst.t === 'found' ? slots.found[h.dst.f] : slots.cols[h.dst.c]);
+  flash(ids, 'hint', 1500);
+  if (h.src.t === 'found') toast('Drag this card back down from its pile');
+}
 function hint() {
   if (busy || !G || G.won) return;
-  const h = findHint();
-  if (h) {
-    const ids = srcIds(h.src);
-    const pile = h.dst.t === 'found' ? G.found[h.dst.f] : G.cols[h.dst.c];
-    if (pile.length) ids.push(h.dst.t === 'found' ? top(pile) : top(pile).id);
-    else flashSlot(h.dst.t === 'found' ? slots.found[h.dst.f] : slots.cols[h.dst.c]);
-    flash(ids, 'hint', 1500);
-  } else if (!deckHasPlay()) {
-    stuck = true;
-    announceStuck();
-  } else if (G.stock.length) {
+  const ahead = lookAhead(25000);
+  if (ahead.stuck) { stuck = true; announceStuck(); return; }
+  // The look-ahead's own move comes first; a plain "send it to the foundation" could undo a useful pull-back.
+  const h = ahead.move || wastePlay() || (ahead.deck ? null : foundationPlay());
+  if (h) showHint(h);
+  else if (G.stock.length) {
     flash([top(G.stock)], 'hint', 1500);
     toast('Nothing to move — draw from the deck');
-  } else {
+  } else if (G.waste.length) {
     flashSlot(slots.stock);
     toast('Nothing to move — turn the deck over');
+  } else {
+    toast('No obvious move — try rearranging the columns');
   }
 }
 function flashSlot(el) { el.classList.add('hint'); setTimeout(() => el.classList.remove('hint'), 1500); }
@@ -754,8 +815,9 @@ board.addEventListener('pointercancel', e => endPointer(e, true));
 
 function onTap(el, x, y) {
   if (busy) return;
+  // A tap on the deck always draws, even if the card just drawn is still sliding away from it.
+  if (y < L.tabY && colAt(x) === STOCK_COL) { draw(); return; }
   if (!el) {
-    if (y < L.tabY && colAt(x) === STOCK_COL) { draw(); return; }
     if (sel) {
       const dst = destAt(x, y, srcIds(sel)[0]);
       if (dst && legal(sel, dst)) { move(sel, dst); return; }
