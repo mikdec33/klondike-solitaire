@@ -431,7 +431,25 @@ function undo() {
 }
 
 /* ---------- auto-finish ---------- */
-const canFinish = () => !G.won && G.cols.every(col => col.every(k => k.up));
+// True only when the deck is empty, every column card is face up, and a dry run of the finish gets
+// all 52 cards onto the foundations.
+function canFinish() {
+  if (G.won || G.stock.length || G.waste.length || !G.cols.every(col => col.every(k => k.up))) return false;
+  const cols = G.cols.map(col => col.map(k => k.id)), found = G.found.map(f => f.length);
+  let stock = G.stock.slice(), waste = G.waste.slice(), idle = 0;
+  let left = cols.reduce((a, c) => a + c.length, 0) + stock.length + waste.length;
+  const fits = id => found[suit(id)] === rank(id) - 1;
+  while (left) {
+    let from = cols.find(col => col.length && fits(top(col)));
+    if (!from && waste.length && fits(top(waste))) from = waste;
+    if (from) { found[suit(from.pop())]++; left--; idle = 0; continue; }
+    if (idle > stock.length + waste.length + 2) return false;
+    idle++;
+    if (!stock.length) { stock = waste.reverse(); waste = []; }
+    else for (let n = 0; n < G.draw && stock.length; n++) waste.push(stock.pop());
+  }
+  return true;
+}
 function nextToFoundation() {
   for (let c = 0; c < 7; c++) {
     const col = G.cols[c];
@@ -460,8 +478,7 @@ function finish() {
       drawOnce();
       render();
     } else {
-      busy = false; save(); hud();
-      toast('Could not finish automatically — a card is stuck in the deck', 4000);
+      busy = false; save(); hud(); checkStuck();
       return;
     }
     setTimeout(step, src ? 95 : 60);

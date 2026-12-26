@@ -1,7 +1,7 @@
 // Offline cache for Klondike Solitaire.
 // Serves from the cache first so the game opens instantly with no connection,
 // then refreshes the cache in the background so updates show up on the next launch.
-const CACHE = 'klondike-v3';
+const CACHE = 'klondike-v5';
 const ASSETS = [
   './',
   'index.html',
