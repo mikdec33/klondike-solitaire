@@ -53,6 +53,7 @@ button{font:inherit;color:inherit;touch-action:manipulation;cursor:pointer}
 .bar button:active{background:rgba(255,255,255,.2)}
 .bar button:disabled{opacity:.38}
 .bar button.go{background:var(--gold);color:#3a2800}
+.bar button.nudge{animation:pulse .5s ease-in-out 4}
 .badge{
   min-width:20px;height:20px;padding:0 6px;border-radius:10px;background:var(--gold);color:#3a2800;
   font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;
@@ -188,7 +189,7 @@ button{font:inherit;color:inherit;touch-action:manipulation;cursor:pointer}
     <button id="btn-menu">Menu</button>
     <button id="btn-hint">Hint</button>
     <button id="btn-undo">Undo</button>
-    <button id="btn-draw"><span id="draw-label">Draw</span> <span class="badge" id="left"></span></button>
+    <button id="btn-deal">New Deal</button>
   </nav>
 </div>
 
@@ -248,6 +249,7 @@ let L = {};            // layout metrics
 let slots = null;
 let sel = null;        // selected source in "select" tap mode
 let busy = false;
+let stuck = false;     // true once the "no more moves" alert has been shown for this position
 let ptr = null;
 let prefs = load(PREF_KEY, { tap: 'auto', draw: 1 });
 let stats = load(STATS_KEY, {});
@@ -311,7 +313,7 @@ function newGame(draw) {
     for (let c = row; c < 7; c++) { G.cols[c].push({ id: deck[n], up: c === row }); order.push(deck[n]); n++; }
   }
   G.stock = deck.slice(n);
-  hist = []; initSnap = snap(); sel = null; busy = false;
+  hist = []; initSnap = snap(); sel = null; busy = false; stuck = false;
   prefs.draw = draw; store(PREF_KEY, prefs);
   layout();
   board.classList.add('notrans');
@@ -323,7 +325,7 @@ function newGame(draw) {
 }
 function restartDeal() {
   restore(initSnap);
-  G.time = 0; G.won = false; hist = []; sel = null; busy = false;
+  G.time = 0; G.won = false; hist = []; sel = null; busy = false; stuck = false;
   render(); save();
 }
 
@@ -344,16 +346,18 @@ function srcOf(id) {
 function sameSrc(a, b) {
   return !!a && !!b && a.t === b.t && a.c === b.c && a.i === b.i && a.f === b.f;
 }
+const fitsFound = id => G.found[suit(id)].length === rank(id) - 1;
+function fitsCol(id, c) {
+  const col = G.cols[c];
+  if (!col.length) return rank(id) === 13;
+  const t = top(col);
+  return t.up && red(t.id) !== red(id) && rank(t.id) === rank(id) + 1;
+}
 function legal(src, dst) {
   const ids = srcIds(src), head = ids[0];
-  if (dst.t === 'found') {
-    return ids.length === 1 && src.t !== 'found' && suit(head) === dst.f && G.found[dst.f].length === rank(head) - 1;
-  }
+  if (dst.t === 'found') return ids.length === 1 && src.t !== 'found' && suit(head) === dst.f && fitsFound(head);
   if (src.t === 'col' && src.c === dst.c) return false;
-  const col = G.cols[dst.c];
-  if (!col.length) return rank(head) === 13;
-  const t = top(col);
-  return t.up && red(t.id) !== red(head) && rank(t.id) === rank(head) + 1;
+  return fitsCol(head, dst.c);
 }
 function autoDest(src) {
   if (src.t === 'found') return null;
@@ -398,7 +402,7 @@ function move(src, dst) {
   G.score = Math.max(0, G.score + flipped.length * 5);
   render({ boost: ids });
   flash(flipped, 'flipin', 260);
-  if (isWon()) win(); else save();
+  if (isWon()) win(); else { save(); checkStuck(); }
 }
 function drawOnce() {
   if (!G.stock.length) {
@@ -417,13 +421,13 @@ function draw() {
   sel = null;
   const ids = drawOnce();
   render({ boost: ids });
-  save();
+  save(); checkStuck();
 }
 function undo() {
   if (busy || !hist.length || G.won) return;
   restore(hist.pop());
   sel = null;
-  render(); save();
+  render(); save(); checkStuck();
 }
 
 /* ---------- auto-finish ---------- */
@@ -457,14 +461,19 @@ function finish() {
       render();
     } else {
       busy = false; save(); hud();
-      toast('Could not finish automatically — a card is stuck in the deck');
+      toast('Could not finish automatically — a card is stuck in the deck', 4000);
       return;
     }
     setTimeout(step, src ? 95 : 60);
   })();
 }
 
-/* ---------- hint ---------- */
+/* ---------- hint and "no more moves" ---------- */
+// Is there a King that could still use an empty column?
+function kingWaiting() {
+  return [12, 25, 38, 51].some(k => !G.found[suit(k)].includes(k) && !G.cols.some(col => col.length && col[0].id === k));
+}
+// A move worth making right now, or null. Moves that only shuffle cards back and forth are left out.
 function findHint() {
   const singles = [];
   G.cols.forEach((col, c) => { if (col.length) singles.push({ t: 'col', c, i: col.length - 1 }); });
@@ -481,10 +490,57 @@ function findHint() {
     }
     return null;
   };
+  // turn over a face-down card
   for (const src of blocks) { if (src.i > 0) { const h = toCol(src, true); if (h) return h; } }
+  // play the card showing on the deck
   if (G.waste.length) { const h = toCol({ t: 'waste' }, true); if (h) return h; }
-  for (const src of blocks) { if (src.i === 0) { const h = toCol(src, false); if (h) return h; } }
+  // split a run to uncover a card that can go straight to its foundation
+  for (const b of blocks) {
+    const col = G.cols[b.c];
+    for (let j = b.i + 1; j < col.length; j++) {
+      if (!fitsFound(col[j - 1].id)) continue;
+      const h = toCol({ t: 'col', c: b.c, i: j }, false);
+      if (h) return h;
+    }
+  }
+  // clear a column, if a King is waiting for the space
+  if (kingWaiting()) {
+    for (const src of blocks) { if (src.i === 0 && rank(G.cols[src.c][0].id) !== 13) { const h = toCol(src, false); if (h) return h; } }
+  }
   return null;
+}
+// Every deck card that can come up by drawing: the rest of this pass, then a fresh pass after turning the deck over.
+function deckTops() {
+  const out = new Set(), n = G.draw;
+  const pass = order => {
+    for (let i = n - 1; i < order.length; i += n) out.add(order[i]);
+    if (order.length % n) out.add(order[order.length - 1]);
+  };
+  if (G.waste.length) out.add(top(G.waste));
+  const rest = G.stock.slice().reverse();
+  pass(rest);
+  pass(G.waste.concat(rest));
+  return out;
+}
+function deckHasPlay() {
+  for (const id of deckTops()) {
+    if (fitsFound(id)) return true;
+    for (let c = 0; c < 7; c++) if (fitsCol(id, c)) return true;
+  }
+  return false;
+}
+const NO_MOVES = 'No more moves — tap New Deal to start again';
+function announceStuck() {
+  toast(NO_MOVES, 4500);
+  const b = $('#btn-deal');
+  b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge');
+  setTimeout(() => b.classList.remove('nudge'), 2200);
+}
+function checkStuck() {
+  if (!G || G.won || busy) return;
+  const now = !findHint() && !deckHasPlay();
+  if (now && !stuck) announceStuck();
+  stuck = now;
 }
 function hint() {
   if (busy || !G || G.won) return;
@@ -495,14 +551,15 @@ function hint() {
     if (pile.length) ids.push(h.dst.t === 'found' ? top(pile) : top(pile).id);
     else flashSlot(h.dst.t === 'found' ? slots.found[h.dst.f] : slots.cols[h.dst.c]);
     flash(ids, 'hint', 1500);
+  } else if (!deckHasPlay()) {
+    stuck = true;
+    announceStuck();
   } else if (G.stock.length) {
     flash([top(G.stock)], 'hint', 1500);
     toast('Nothing to move — draw from the deck');
-  } else if (G.waste.length) {
+  } else {
     flashSlot(slots.stock);
     toast('Nothing to move — turn the deck over');
-  } else {
-    toast('No moves left. Try Undo, or start a new game.');
   }
 }
 function flashSlot(el) { el.classList.add('hint'); setTimeout(() => el.classList.remove('hint'), 1500); }
@@ -606,13 +663,11 @@ function hud() {
   $('#score').textContent = G.score;
   $('#moves').textContent = G.moves;
   $('#time').textContent = fmtTime(G.time);
-  const fin = canFinish(), b = $('#btn-draw');
+  const fin = canFinish(), b = $('#btn-hint');
   b.classList.toggle('go', fin);
-  $('#draw-label').textContent = fin ? 'Finish' : G.stock.length || !G.waste.length ? 'Draw' : 'Redeal';
-  $('#left').textContent = fin || !G.stock.length ? '' : G.stock.length;
-  b.disabled = G.won || (!fin && !G.stock.length && !G.waste.length);
+  b.textContent = fin ? 'Finish' : 'Hint';
+  b.disabled = G.won;
   $('#btn-undo').disabled = !hist.length || G.won;
-  $('#btn-hint').disabled = G.won;
 }
 function flash(ids, cls, ms) {
   ids.forEach(id => {
@@ -622,11 +677,11 @@ function flash(ids, cls, ms) {
   });
 }
 let toastTimer = 0;
-function toast(msg) {
+function toast(msg, ms) {
   const t = $('#toast');
   t.textContent = msg; t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms || 2600);
 }
 
 /* ---------- input: tap and drag ---------- */
@@ -788,9 +843,22 @@ function confetti() {
 
 $('#btn-menu').onclick = openMenu;
 $('#btn-close').onclick = closeMenu;
-$('#btn-hint').onclick = hint;
+$('#btn-hint').onclick = () => { if (G && canFinish()) finish(); else hint(); };
 $('#btn-undo').onclick = undo;
-$('#btn-draw').onclick = () => { if (G && canFinish()) finish(); else draw(); };
+let dealArmed = 0;
+$('#btn-deal').onclick = () => {
+  if (busy || !G) return;
+  // A game in progress needs a second tap, unless it is already out of moves.
+  if (G.moves > 0 && !G.won && !stuck && Date.now() > dealArmed) {
+    dealArmed = Date.now() + 3500;
+    toast('Tap New Deal again to start a new game', 3500);
+    return;
+  }
+  dealArmed = 0;
+  $('#toast').classList.remove('show');
+  $('#win').hidden = true;
+  newGame(G.draw);
+};
 $('#btn-restart').onclick = () => { $('#menu').hidden = true; restartDeal(); };
 $('#btn-again').onclick = () => { $('#win').hidden = true; newGame(G.draw); };
 $('#btn-win-menu').onclick = openMenu;
@@ -832,7 +900,7 @@ buildSlots();
 buildCards();
 if (loadGame()) {
   relayout();
-  if (G.won) showWin();
+  if (G.won) showWin(); else checkStuck();
 } else {
   newGame(prefs.draw === 3 ? 3 : 1);
 }
